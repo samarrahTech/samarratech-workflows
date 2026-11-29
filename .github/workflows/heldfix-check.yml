@@ -157,6 +157,11 @@ jobs:
           # playwright-core is the locked dependency; `npx playwright` would fetch
           # whatever `playwright` is latest on npm, outside the lockfile.
           node_modules/.bin/playwright-core install --with-deps chromium
+          # Heldfix runs Chromium with its sandbox on (HF-058). Ubuntu 24.04 runners restrict unprivileged user
+          # namespaces through AppArmor, which the sandbox needs; without this Chrome exits at launch.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
 
       - name: Scan production and the preview, then diff
         id: scan
