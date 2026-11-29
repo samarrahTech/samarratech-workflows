@@ -175,7 +175,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          SEO_AUTOFIX_BROWSER="$(ls -d ~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | sort -V | tail -1)"
+          # The Chromium the locked playwright-core installed, not whichever revision is newest in the cache.
+          SEO_AUTOFIX_BROWSER="$(node -e 'console.log(require("playwright-core").chromium.executablePath())')"
+          [ -x "$SEO_AUTOFIX_BROWSER" ] || { echo "::error::Chromium not found at '$SEO_AUTOFIX_BROWSER'"; exit 1; }
           export SEO_AUTOFIX_BROWSER
           heldfix() { node_modules/.bin/tsx src/cli/main.ts "$@"; }
           # A scan that reached no page still exits 0. Diffing it would report every
