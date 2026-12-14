@@ -31,6 +31,14 @@ on:
           rather than a CI pin (e.g. published libraries).
         type: string
         default: package.json
+      github-packages-scope:
+        description: |
+          npm scope to install from GitHub Packages (npm.pkg.github.com), for
+          example `@your-account`. Empty = public npm registry only. The
+          calling job must grant `packages: read`, and the package must list
+          the calling repo under "Manage Actions access".
+        type: string
+        default: ''
 
 jobs:
   ci:
@@ -41,6 +49,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The scope is written into .npmrc, so accept only an npm scope name.
+      - name: Check github-packages-scope
+        if: ${{ inputs.github-packages-scope != '' }}
+        env:
+          SCOPE: ${{ inputs.github-packages-scope }}
+        run: |
+          [[ "$SCOPE" =~ ^@[a-z0-9][a-z0-9._-]*$ ]] || { echo "::error::github-packages-scope must be an npm scope such as @your-account"; exit 1; }
+
       # Pin a bounded range in engines (e.g. "24.x"): setup-node resolves a
       # range to its newest match, so ">=24" would silently follow each new
       # Node major.
@@ -49,8 +65,17 @@ jobs:
           node-version-file: ${{ inputs.working-directory }}/${{ inputs.node-version-file }}
           cache: npm
           cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+          # With a scope, setup-node writes an .npmrc that sends that scope to
+          # GitHub Packages and reads the token from NODE_AUTH_TOKEN. Empty
+          # values leave npm on the public registry.
+          registry-url: ${{ inputs.github-packages-scope != '' && 'https://npm.pkg.github.com' || '' }}
+          scope: ${{ inputs.github-packages-scope }}
 
+      # The token is set on the install steps only, so build, test and any
+      # later code never see it.
       - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ inputs.github-packages-scope != '' && github.token || '' }}
 
       # Both script names exist in the fleet (typecheck / check-types);
       # --if-present makes whichever is absent a no-op.

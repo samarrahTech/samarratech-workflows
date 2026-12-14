@@ -34,6 +34,25 @@ jobs:
 
 Also copy `templates/dependabot.yml` into each repo — Dependabot has no central config.
 
+## Private packages from GitHub Packages
+
+`node-ci.yml`, `deploy-cf-pages.yml`, `deploy-cf-worker.yml`, `e2e-playwright.yml` and `greenci.yml` take an optional `github-packages-scope` input (for example `@your-account`). When it is set, `npm ci` resolves that scope from `https://npm.pkg.github.com` with the job's `GITHUB_TOKEN`. When it is empty, nothing changes. Three things must be true:
+
+1. The calling job grants `packages: read` (a reusable workflow cannot hold more than its caller grants).
+2. The package lists the calling repository under **Package settings → Manage Actions access**.
+3. The token is passed only to the install steps (`npm ci`, and wrangler-action's own `npm i wrangler`), never to build, test or model-written code.
+
+```yaml
+jobs:
+  site:
+    permissions:
+      contents: read
+      packages: read
+    uses: samarrahTech/samarratech-workflows/.github/workflows/node-ci.yml@v1
+    with:
+      github-packages-scope: '@your-account'
+```
+
 ## Versioning
 
 Callers pin `@v1`. Non-breaking changes: commit to `main`, test on the lowest-stakes caller (greenci-worker) via `@main`, then move the `v1` tag. Breaking changes: new `v2` tag, migrate callers deliberately.

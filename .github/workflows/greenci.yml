@@ -71,6 +71,14 @@ on:
       tests-failed:
         description: Number of generated tests that failed
         value: ${{ jobs.greenci.outputs.tests-failed }}
+      github-packages-scope:
+        description: |
+          npm scope to install from GitHub Packages (npm.pkg.github.com), for
+          example `@your-account`. Empty = public npm registry only. The
+          calling job must grant `packages: read`, and the package must list
+          the calling repo under "Manage Actions access".
+        type: string
+        default: ''
     secrets:
       GREENCI_API_KEY:
         required: false
@@ -152,12 +160,29 @@ jobs:
           # in .git/config where that code can read it.
           persist-credentials: false
 
+      # The scope is written into .npmrc, so accept only an npm scope name.
+      - name: Check github-packages-scope
+        if: ${{ inputs.github-packages-scope != '' }}
+        env:
+          SCOPE: ${{ inputs.github-packages-scope }}
+        run: |
+          [[ "$SCOPE" =~ ^@[a-z0-9][a-z0-9._-]*$ ]] || { echo "::error::github-packages-scope must be an npm scope such as @your-account"; exit 1; }
+
       - uses: actions/setup-node@v7
         with:
           node-version-file: package.json
           cache: npm
+          # With a scope, setup-node writes an .npmrc that sends that scope to
+          # GitHub Packages and reads the token from NODE_AUTH_TOKEN. Empty
+          # values leave npm on the public registry.
+          registry-url: ${{ inputs.github-packages-scope != '' && 'https://npm.pkg.github.com' || '' }}
+          scope: ${{ inputs.github-packages-scope }}
 
+      # The token is set on this step only: the steps after it run
+      # model-written test code, which must not see it.
       - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ inputs.github-packages-scope != '' && github.token || '' }}
 
       - name: Set run env
         if: ${{ inputs.run-env != '' }}
