@@ -1,0 +1,321 @@
+name: Heldfix self-fix
+
+# Weekly Heldfix self-fix on one of our own sites (platform spec §6 E4): scan
+# the live site, ask `heldfix fix` for a patch for each open Tier 0 finding that
+# has a codemod, and open one pull request per rule in the caller repo,
+# labelled `seo-autofix` and `dogfood`. Dogfood PRs never count toward the
+# Heldfix Stage 0 gate (E4).
+#
+# Two jobs, as in heldfix-check.yml, so the job that renders pages and runs
+# Heldfix holds no write access:
+#   - `plan` (contents: read, HELDFIX_REPO_TOKEN only) scans the site, runs the
+#     codemods against a read-only checkout and uploads the patches, PR titles
+#     and bodies as an artifact.
+#   - `open` (contents: write, pull-requests: write, no secrets) runs no Heldfix
+#     code. It applies each patch on a new branch and checks what was staged
+#     (no path under .github/, no binary file, at most 5 files and 200 changed
+#     lines, renames counted as delete plus add) before it commits and opens
+#     the PR. A patch that no longer applies is skipped with a warning.
+#
+# A rule already has a PR when an open PR or a closed-unmerged PR (a declined
+# fix) with the `dogfood` label and the title prefix `seo(<rule>)` exists; it
+# is then skipped, so a declined fix is not proposed again every week, and it
+# does not use up `max-prs`. When GitHub cannot answer that question the rule
+# is skipped too. Patches are made against, and PRs opened on, the default
+# branch, whichever branch a manual run was started from.
+#
+# Callers need:
+#   - secrets.HELDFIX_REPO_TOKEN: read-only token for the private
+#     samarrahTech/heldfix repo (Contents: read). Without it the run explains
+#     the skip and passes.
+#   - job permissions `contents: write`, `pull-requests: write` and
+#     `issues: write` (labels) on the calling job.
+#   - the repository setting "Allow GitHub Actions to create and approve pull
+#     requests" (Settings > Actions > General > Workflow permissions). Without
+#     it the PR step explains the skip and passes.
+#
+# Pull requests opened with the workflow's GITHUB_TOKEN start no other
+# workflow runs, so CI does not run on them by itself. Close and reopen the PR,
+# or push a commit to its branch, to run the checks.
+
+on:
+  workflow_call:
+    inputs:
+      site-url:
+        description: The live production site, e.g. https://heldfix.com/
+        type: string
+        required: true
+      max-pages:
+        description: Page cap for the scan
+        type: number
+        default: 30
+      max-prs:
+        description: At most this many PRs per run (the pilot change budget is 3)
+        type: number
+        default: 3
+      heldfix-ref:
+        description: samarrahTech/heldfix ref to run. `main` until Heldfix has a tagged release.
+        type: string
+        default: main
+    outputs:
+      prs-opened:
+        description: Number of pull requests this run opened
+        value: ${{ jobs.open.outputs.opened }}
+    secrets:
+      HELDFIX_REPO_TOKEN:
+        required: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # The `secrets` context is not available in `if:`, so presence checks go through env.
+      HAS_TOKEN: ${{ secrets.HELDFIX_REPO_TOKEN != '' && 'yes' || 'no' }}
+      # Not a dot-directory: upload-artifact skips hidden paths.
+      OUT: ${{ github.workspace }}/heldfix-out
+    outputs:
+      patches: ${{ steps.plan.outputs.patches }}
+      artifact: ${{ steps.inputs.outputs.artifact }}
+    steps:
+      - name: Explain why Heldfix was skipped
+        if: env.HAS_TOKEN != 'yes'
+        run: |
+          echo "::notice title=Heldfix skipped::HELDFIX_REPO_TOKEN is not set for this run." \
+               "Add a read-only token for samarrahTech/heldfix as the HELDFIX_REPO_TOKEN secret."
+
+      # Inputs go through env, never interpolated into the script body.
+      - name: Check inputs
+        id: inputs
+        if: env.HAS_TOKEN == 'yes'
+        env:
+          SITE_URL: ${{ inputs.site-url }}
+          MAX_PAGES: ${{ inputs.max-pages }}
+          MAX_PRS: ${{ inputs.max-prs }}
+          HELDFIX_REF: ${{ inputs.heldfix-ref }}
+        run: |
+          if [[ ! "$SITE_URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$ ]]; then
+            echo "::error::site-url must be an https URL, got '$SITE_URL'"; exit 1
+          fi
+          if [[ ! "$MAX_PAGES" =~ ^[0-9]+$ ]] || (( 10#$MAX_PAGES < 1 || 10#$MAX_PAGES > 100 )); then
+            echo "::error::max-pages must be a whole number from 1 to 100, got '$MAX_PAGES'"; exit 1
+          fi
+          if [[ ! "$MAX_PRS" =~ ^[0-9]+$ ]] || (( 10#$MAX_PRS < 1 || 10#$MAX_PRS > 3 )); then
+            echo "::error::max-prs must be 1, 2 or 3, got '$MAX_PRS'"; exit 1
+          fi
+          if [[ ! "$HELDFIX_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ || "$HELDFIX_REF" == *..* ]]; then
+            echo "::error::heldfix-ref must be a branch, tag or sha, got '$HELDFIX_REF'"; exit 1
+          fi
+          site="${SITE_URL#https://}"; site="${site%%/*}"; site="${site//:/_}"
+          # Unique per run, attempt and site: a re-run or a second call in one run must not collide.
+          echo "artifact=heldfix-self-fix-$site-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the site repository (default branch, read-only)
+        if: env.HAS_TOKEN == 'yes'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: site
+          persist-credentials: false
+
+      - name: Fetch Heldfix
+        if: env.HAS_TOKEN == 'yes'
+        uses: actions/checkout@v7
+        with:
+          repository: samarrahTech/heldfix
+          ref: ${{ inputs.heldfix-ref }}
+          token: ${{ secrets.HELDFIX_REPO_TOKEN }}
+          path: .heldfix
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        if: env.HAS_TOKEN == 'yes'
+        with:
+          node-version-file: .heldfix/package.json
+          cache: npm
+          cache-dependency-path: .heldfix/package-lock.json
+
+      - name: Install Heldfix and Chromium
+        if: env.HAS_TOKEN == 'yes'
+        working-directory: .heldfix
+        run: |
+          npm ci
+          # playwright-core is the locked dependency; `npx playwright` would
+          # fetch whatever `playwright` is latest on npm.
+          node_modules/.bin/playwright-core install --with-deps chromium
+          # Heldfix runs Chromium with its sandbox on (HF-058). Ubuntu 24.04 runners restrict unprivileged user
+          # namespaces through AppArmor, which the sandbox needs; without this Chrome exits at launch.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Scan the site and prepare one patch per Tier 0 rule
+        id: plan
+        if: env.HAS_TOKEN == 'yes'
+        working-directory: .heldfix
+        env:
+          SITE_URL: ${{ inputs.site-url }}
+          MAX_PAGES: ${{ inputs.max-pages }}
+        run: |
+          set -euo pipefail
+          SEO_AUTOFIX_BROWSER="$(node -e 'console.log(require("playwright-core").chromium.executablePath())')"
+          [ -x "$SEO_AUTOFIX_BROWSER" ] || { echo "::error::Chromium not found at '$SEO_AUTOFIX_BROWSER'"; exit 1; }
+          export SEO_AUTOFIX_BROWSER
+          heldfix() { node_modules/.bin/tsx src/cli/main.ts "$@"; }
+          mkdir -p "$OUT/patches"
+          # --decisions none: owner decisions live in the private pilots repo; a declined
+          # fix is recognised by its closed PR instead (see the `open` job).
+          scan=$(heldfix scan "$SITE_URL" --max-pages "$MAX_PAGES" --perf none --decisions none --out "$OUT/scans" --json)
+          ok=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).summary.pagesOk)' "$scan")
+          if (( ok == 0 )); then
+            echo "::error title=Heldfix scan incomplete::The scan of $SITE_URL loaded no page."; exit 1
+          fi
+          # Open, actionable Tier 0 findings: one line per rule, "<rule> <findingId>" (first finding of the rule).
+          node -e '
+            const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const seen = new Set();
+            for (const f of s.findings) {
+              if (f.status === "suppressed" || f.informational || f.tier !== 0 || seen.has(f.ruleId)) continue;
+              seen.add(f.ruleId);
+              console.log(`${f.ruleId} ${f.findingId}`);
+            }
+          ' "$scan" > "$OUT/t0.txt"
+          # Every rule gets a patch here; the `open` job skips rules that already have a PR and stops at max-prs.
+          n=0
+          while read -r rule finding; do
+            dir="$OUT/patches/$rule"
+            mkdir -p "$dir"
+            set +e
+            heldfix fix "$scan" --rule "$rule" --repo "$GITHUB_WORKSPACE/site" --out "$dir/patch.diff" > "$dir/stdout.txt" 2> "$dir/stderr.txt"
+            code=$?
+            set -e
+            if (( code == 2 )); then echo "$rule: no codemod"; rm -rf "$dir"; continue; fi
+            if (( code != 0 )); then echo "::warning title=Heldfix fix failed::$rule: $(tail -n 1 "$dir/stderr.txt")"; rm -rf "$dir"; continue; fi
+            if [[ ! -s "$dir/patch.diff" ]]; then echo "$rule: $(head -n 1 "$dir/stdout.txt")"; rm -rf "$dir"; continue; fi
+            codemod=$(sed -n 's/^codemod \([^ ]*\) .*/\1/p' "$dir/stderr.txt" | head -n 1)
+            files=$(sed -n 's/^codemod [^ ]* → //p' "$dir/stderr.txt" | head -n 1 | tr -d ',')
+            # The finding the codemod acted on, when this Heldfix version reports it; else the rule's first finding.
+            used=$(sed -n 's/^finding \([A-Za-z0-9_-]*\)$/\1/p' "$dir/stderr.txt" | head -n 1)
+            # shellcheck disable=SC2086 # files is a space-separated list by design
+            heldfix pr-body "$scan" --finding "${used:-$finding}" --produced-by "${codemod:-codemod}" --files $files \
+              --verified "Patch generated by heldfix fix against the default branch" > "$dir/pr.md"
+            head -n 1 "$dir/pr.md" > "$dir/title.txt"
+            tail -n +3 "$dir/pr.md" > "$dir/body.md"
+            rm -f "$dir/pr.md" "$dir/stdout.txt" "$dir/stderr.txt"
+            echo "$rule: patch ready (${codemod:-codemod}: $files)"
+            n=$((n + 1))
+          done < "$OUT/t0.txt"
+          echo "patches=$n" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Heldfix self-fix: $SITE_URL"
+            echo
+            echo "Open Tier 0 rules: $(wc -l < "$OUT/t0.txt" | tr -d ' '). Patches prepared: $n."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the patches
+        if: env.HAS_TOKEN == 'yes' && steps.plan.outputs.patches != '0'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.inputs.outputs.artifact }}
+          path: ${{ env.OUT }}/patches
+          if-no-files-found: error
+          retention-days: 7
+
+  open:
+    needs: plan
+    if: needs.plan.outputs.patches != '' && needs.plan.outputs.patches != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    # A scheduled run and a manual one must not both decide a rule has no PR and race to open it.
+    concurrency:
+      group: heldfix-self-fix-${{ github.repository }}
+      cancel-in-progress: false
+    outputs:
+      opened: ${{ steps.open.outputs.opened }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: site
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.plan.outputs.artifact }}
+          path: patches
+
+      - name: Open one pull request per patch
+        id: open
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCHES: ${{ github.workspace }}/patches
+          SITE_URL: ${{ inputs.site-url }}
+          MAX_PRS: ${{ inputs.max-prs }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -uo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for label in "seo-autofix:0E8A16:Opened by Heldfix" "dogfood:5319E7:Our own tools on our own repos"; do
+            IFS=: read -r name color desc <<< "$label"
+            gh label create "$name" --color "$color" --description "$desc" >/dev/null 2>&1 || true
+          done
+          opened=0
+          failed=0
+          trap 'echo "opened=$opened" >> "$GITHUB_OUTPUT"; echo "Pull requests opened for $SITE_URL: $opened" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          for dir in "$PATCHES"/*/; do
+            (( opened < 10#$MAX_PRS )) || { echo "max-prs ($MAX_PRS) reached"; break; }
+            rule=$(basename "$dir")
+            # The artifact is data from the plan job: check every name, title and path before use.
+            if [[ ! "$rule" =~ ^T0-[A-Z0-9-]+$ ]]; then echo "::warning::skipping unexpected entry '$rule'"; continue; fi
+            patch="$dir/patch.diff"
+            [[ -s "$patch" && -s "$dir/title.txt" && -s "$dir/body.md" ]] || { echo "::warning::$rule: incomplete patch entry"; continue; }
+            title=$(head -n 1 "$dir/title.txt")
+            if [[ "$title" != "seo($rule): "* || ${#title} -gt 200 ]]; then echo "::warning::$rule: unexpected PR title; skipped"; continue; fi
+            # An open or declined (closed, unmerged) dogfood PR for this rule means: do not propose it again.
+            if ! existing=$(gh pr list --state all --label dogfood --search "\"seo($rule)\" in:title" --limit 100 --json state,title \
+                 --jq "[.[] | select(.title | startswith(\"seo($rule)\")) | select(.state == \"OPEN\" or .state == \"CLOSED\")] | length"); then
+              echo "::warning::$rule: could not list existing PRs; skipped this week"; continue
+            fi
+            if [[ ! "$existing" =~ ^[0-9]+$ ]]; then echo "::warning::$rule: unexpected PR count '$existing'; skipped"; continue; fi
+            if (( existing > 0 )); then echo "$rule: an open or declined PR already exists; skipped"; continue; fi
+            branch="heldfix/self-fix/$(echo "$rule" | tr '[:upper:]' '[:lower:]')-$(date -u +%Y%m%d)"
+            git checkout -q -B "$branch" "origin/$BASE"
+            if ! git apply --index "$patch" 2> "${RUNNER_TEMP:-/tmp}/apply.err"; then
+              echo "::warning title=Heldfix patch skipped::$rule no longer applies to $BASE: $(head -n 1 "${RUNNER_TEMP:-/tmp}/apply.err")"
+              git reset -q --hard; continue
+            fi
+            # Check what was staged, not what the patch claims: renames as delete plus add, binary files refused.
+            paths=$(git diff --cached --no-renames --name-only)
+            nfiles=$(printf '%s\n' "$paths" | grep -c . || true)
+            stat=$(git diff --cached --no-renames --numstat)
+            lines=$(awk '{a += $1 + $2} END {print a + 0}' <<< "$stat")
+            if grep -q '^-' <<< "$stat"; then reason="it changes a binary file"
+            elif grep -Eq '^\.github/' <<< "$paths"; then reason="it touches .github/"
+            elif (( nfiles == 0 || nfiles > 5 || lines > 200 )); then reason="it changes $nfiles files and $lines lines (budget: 5 files, 200 lines)"
+            else reason=""; fi
+            if [[ -n "$reason" ]]; then
+              echo "::warning title=Heldfix patch refused::$rule: $reason"
+              git reset -q --hard; continue
+            fi
+            git commit -q -m "$title"
+            if ! git push -q --force origin "$branch"; then echo "::error::$rule: push failed"; failed=1; continue; fi
+            body="$dir/body.md"
+            printf '\n\n---\nOpened by the weekly Heldfix self-fix (`dogfood`): excluded from the Stage 0 gate. CI does not start on PRs opened by GitHub Actions; close and reopen this PR to run the checks.\n' >> "$body"
+            if out=$(gh pr create --base "$BASE" --head "$branch" --title "$title" --body-file "$body" --label seo-autofix --label dogfood 2>&1); then
+              echo "$rule: $out"; opened=$((opened + 1))
+            elif grep -q "not permitted to create or approve pull requests" <<< "$out"; then
+              git push -q origin --delete "$branch" || true
+              echo "::notice title=Heldfix PR skipped::GitHub Actions may not open pull requests in this repository. Turn on Settings > Actions > General > 'Allow GitHub Actions to create and approve pull requests'."
+              break
+            else
+              echo "::error::$rule: gh pr create failed: $out"; failed=1
+            fi
+          done
+          exit "$failed"
