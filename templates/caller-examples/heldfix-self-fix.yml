@@ -1,0 +1,24 @@
+# Weekly Heldfix self-fix (platform spec §6 E4). Copy into .github/workflows/ of a
+# landing repo and set site-url. Needs the HELDFIX_REPO_TOKEN secret and the repo
+# setting "Allow GitHub Actions to create and approve pull requests".
+name: Heldfix self-fix
+
+on:
+  schedule:
+    - cron: "0 7 * * 1" # Mondays 07:00 UTC, after the 06:00 pilot scan
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  self-fix:
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    # @main until heldfix-self-fix.yml is in the v1 tag.
+    uses: samarrahTech/samarratech-workflows/.github/workflows/heldfix-self-fix.yml@main
+    with:
+      site-url: https://example.com/
+    secrets:
+      HELDFIX_REPO_TOKEN: ${{ secrets.HELDFIX_REPO_TOKEN }}
