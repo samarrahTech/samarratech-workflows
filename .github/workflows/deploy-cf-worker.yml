@@ -24,6 +24,14 @@ on:
         description: wrangler major version for wrangler-action
         type: string
         default: '4'
+      github-packages-scope:
+        description: |
+          npm scope to install from GitHub Packages (npm.pkg.github.com), for
+          example `@your-account`. Empty = public npm registry only. The
+          calling job must grant `packages: read`, and the package must list
+          the calling repo under "Manage Actions access".
+        type: string
+        default: ''
     secrets:
       CLOUDFLARE_API_TOKEN:
         required: true
@@ -39,13 +47,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The scope is written into .npmrc, so accept only an npm scope name.
+      - name: Check github-packages-scope
+        if: ${{ inputs.github-packages-scope != '' }}
+        env:
+          SCOPE: ${{ inputs.github-packages-scope }}
+        run: |
+          [[ "$SCOPE" =~ ^@[a-z0-9][a-z0-9._-]*$ ]] || { echo "::error::github-packages-scope must be an npm scope such as @your-account"; exit 1; }
+
       - uses: actions/setup-node@v7
         with:
           node-version-file: ${{ inputs.working-directory }}/package.json
           cache: npm
           cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+          # With a scope, setup-node writes an .npmrc that sends that scope to
+          # GitHub Packages and reads the token from NODE_AUTH_TOKEN. Empty
+          # values leave npm on the public registry.
+          registry-url: ${{ inputs.github-packages-scope != '' && 'https://npm.pkg.github.com' || '' }}
+          scope: ${{ inputs.github-packages-scope }}
 
+      # The token is set on the install steps only, so build, test and any
+      # later code never see it.
       - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ inputs.github-packages-scope != '' && github.token || '' }}
 
       - name: Typecheck
         if: ${{ inputs.run-checks }}
@@ -65,6 +90,9 @@ jobs:
           accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: ${{ inputs.working-directory }}
           wranglerVersion: ${{ inputs.wrangler-version }}
+        # wrangler-action runs `npm i wrangler@<version>` in the project, which reads the same .npmrc.
+        env:
+          NODE_AUTH_TOKEN: ${{ inputs.github-packages-scope != '' && github.token || '' }}
 
       - name: Deploy (with Slack webhook sync)
         if: ${{ inputs.sync-slack-webhook }}
@@ -77,4 +105,6 @@ jobs:
           secrets: |
             SLACK_WEBHOOK_URL
         env:
+          # wrangler-action runs `npm i wrangler@<version>` in the project, which reads the same .npmrc.
+          NODE_AUTH_TOKEN: ${{ inputs.github-packages-scope != '' && github.token || '' }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

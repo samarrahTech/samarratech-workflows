@@ -36,6 +36,14 @@ on:
           production. Letters, digits, `.`, `_` and `-` only. Empty = production.
         type: string
         default: ''
+      github-packages-scope:
+        description: |
+          npm scope to install from GitHub Packages (npm.pkg.github.com), for
+          example `@your-account`. Empty = public npm registry only. The
+          calling job must grant `packages: read`, and the package must list
+          the calling repo under "Manage Actions access".
+        type: string
+        default: ''
     secrets:
       CLOUDFLARE_API_TOKEN:
         required: true
@@ -71,12 +79,29 @@ jobs:
 
       - uses: actions/checkout@v7
 
+      # The scope is written into .npmrc, so accept only an npm scope name.
+      - name: Check github-packages-scope
+        if: ${{ inputs.github-packages-scope != '' }}
+        env:
+          SCOPE: ${{ inputs.github-packages-scope }}
+        run: |
+          [[ "$SCOPE" =~ ^@[a-z0-9][a-z0-9._-]*$ ]] || { echo "::error::github-packages-scope must be an npm scope such as @your-account"; exit 1; }
+
       - uses: actions/setup-node@v7
         with:
           node-version-file: package.json
           cache: npm
+          # With a scope, setup-node writes an .npmrc that sends that scope to
+          # GitHub Packages and reads the token from NODE_AUTH_TOKEN. Empty
+          # values leave npm on the public registry.
+          registry-url: ${{ inputs.github-packages-scope != '' && 'https://npm.pkg.github.com' || '' }}
+          scope: ${{ inputs.github-packages-scope }}
 
+      # The token is set on the install steps only, so build, test and any
+      # later code never see it.
       - run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ inputs.github-packages-scope != '' && github.token || '' }}
 
       - name: Typecheck
         if: ${{ inputs.run-checks }}
@@ -107,6 +132,9 @@ jobs:
           accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: ${{ inputs.wrangler-version }}
           command: pages deploy ${{ inputs.output-dir }} --project-name=${{ inputs.project-name }}${{ inputs.branch != '' && format(' --branch={0}', inputs.branch) || '' }}
+        # wrangler-action runs `npm i wrangler@<version>` in the project, which reads the same .npmrc.
+        env:
+          NODE_AUTH_TOKEN: ${{ inputs.github-packages-scope != '' && github.token || '' }}
 
       # A preview exists to be tested by a later job. Fail here, with the
       # reason, rather than handing that job an empty URL.
