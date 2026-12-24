@@ -61,6 +61,14 @@ on:
           run cannot pass as a green 0/0.
         type: number
         default: 0
+      github-packages-scope:
+        description: |
+          npm scope to install from GitHub Packages (npm.pkg.github.com), for
+          example `@your-account`. Empty = public npm registry only. The
+          calling job must grant `packages: read`, and the package must list
+          the calling repo under "Manage Actions access".
+        type: string
+        default: ''
     outputs:
       tests-generated:
         description: Number of tests GreenCI generated (empty when the run was skipped)
@@ -71,14 +79,6 @@ on:
       tests-failed:
         description: Number of generated tests that failed
         value: ${{ jobs.greenci.outputs.tests-failed }}
-      github-packages-scope:
-        description: |
-          npm scope to install from GitHub Packages (npm.pkg.github.com), for
-          example `@your-account`. Empty = public npm registry only. The
-          calling job must grant `packages: read`, and the package must list
-          the calling repo under "Manage Actions access".
-        type: string
-        default: ''
     secrets:
       GREENCI_API_KEY:
         required: false
